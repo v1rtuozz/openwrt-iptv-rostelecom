@@ -4,7 +4,7 @@ set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VER="1.0.3"
+VER="1.0.2"
 TMPDIR=/tmp/iptv-v3
 
 rb_timeout=180
