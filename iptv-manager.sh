@@ -4,10 +4,9 @@ set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VER="3.1.0"
+VER="1.0.3"
 TMPDIR=/tmp/iptv-v3
 
-# ---- то что меняется в меню ----
 rb_timeout=180
 cap_time=20
 single_lan=0
@@ -19,7 +18,6 @@ mask_lan="255.255.255.0"
 ip_up="10.0.0.1/24"
 altnet_list="198.18.20.5 10.179.47.27 10.171.151.11 212.12.12.235 212.12.12.234 212.193.149.193 212.193.157.250 46.235.189.194 195.209.81.195 212.193.155.254 212.193.153.129 212.193.155.240 65.9.46.41"
 
-# ---- рабочее ----
 workdir=""
 snap=""
 confirm=""
@@ -113,11 +111,7 @@ ensure_rule() {
 running() { pidof "$1" >/dev/null 2>&1 || pgrep -x "$1" >/dev/null 2>&1; }
 
 jtrue() {
-    if command -v jsonfilter >/dev/null 2>&1; then
-        jsonfilter -e "@.$1" 2>/dev/null | grep -qx true
-    else
-        grep -Eq "\"$1\"[[:space:]]*:[[:space:]]*true"
-    fi
+    grep -Eq "\"$1\"[[:space:]]*:[[:space:]]*true"
 }
 
 wan_up() {
@@ -130,19 +124,25 @@ wan_up() {
 
 get_model() {
     m=""
-    if [ -r /etc/board.json ] && command -v jsonfilter >/dev/null 2>&1; then
-        m=$(jsonfilter -e '@.model.name' /etc/board.json 2>/dev/null || true)
+    if [ -r /etc/board.json ]; then
+        m=$(awk '
+            /"model"[[:space:]]*:[[:space:]]*\{/ { f = 1 }
+            f && /"name"/ {
+                sub(/^[^"]*"name"[[:space:]]*:[[:space:]]*"/, "")
+                sub(/".*$/, "")
+                print; exit
+            }
+            f && /\}/ { f = 0 }
+        ' /etc/board.json)
+    fi
+    if [ -z "$m" ] && [ -r /etc/board.json ]; then
+        m=$(grep -m1 '"name"' /etc/board.json | sed 's/^[^"]*"name"[[:space:]]*:[[:space:]]*"//; s/".*$//')
     fi
     if [ -z "$m" ] && command -v ubus >/dev/null 2>&1; then
-        m=$(ubus call system board 2>/dev/null | jsonfilter -e '@.model.name' 2>/dev/null || true)
+        m=$(ubus call system board 2>/dev/null | grep -m1 '"name"' | sed 's/^[^"]*"name"[[:space:]]*:[[:space:]]*"//; s/".*$//')
     fi
     printf '%s' "${m:-unknown}"
 }
-
-# ---- UCI value read/write ----
-# uci show даёт "key='value'" с экранированием одинарных кавычек как '\''.
-# Читаем, снимаем внешние кавычки, разэкранируем. Так можно сравнивать
-# с тем что ввёл юзер, включая пароли с кавычками.
 
 uci_get_val() {
     v=$(uci -c "$workdir" show "$1" 2>/dev/null | head -1 | sed "s/^[^=]*=//")
@@ -170,8 +170,6 @@ check_pppoe_written() {
         die "password после записи не совпал. Скорее всего спецсимволы, смотри uci show network.wan"
     return 0
 }
-
-# ---- snapshot/rollback/watchdog ----
 
 make_snap() {
     mkdir -p "$TMPDIR" || die "mkdir $TMPDIR"
@@ -243,8 +241,6 @@ EOF
 
 ok_wd() { kill_wd; rm -rf "$snap"; }
 
-# ---- work ----
-
 prep_work() {
     workdir=$(mktemp -d "$TMPDIR/work.XXXXXX") || die "mktemp work"
     for f in $files; do
@@ -271,13 +267,23 @@ write_all() {
     sync
 }
 
-# ---- LAN ports ----
-
 lan_port_list() {
     ports=""
 
-    if [ -r /etc/board.json ] && command -v jsonfilter >/dev/null 2>&1; then
-        ports=$(jsonfilter -e '@.network.lan.ports[*]' /etc/board.json 2>/dev/null | tr '\n' ' ')
+    if [ -r /etc/board.json ]; then
+        ports=$(awk '
+            BEGIN { in_net=0; in_lan=0; in_ports=0 }
+            /"network"[[:space:]]*:[[:space:]]*\{/ { in_net=1 }
+            in_net && /"lan"[[:space:]]*:[[:space:]]*\{/ { in_lan=1 }
+            in_lan && /"ports"[[:space:]]*:[[:space:]]*\[/ { in_ports=1; next }
+            in_ports {
+                if (/\]/) { in_ports=0; in_lan=0; in_net=0; exit }
+                line = $0
+                gsub(/[",\[\]]/, " ", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (length(line) > 0) printf "%s ", line
+            }
+        ' /etc/board.json)
     fi
 
     if [ -z "$ports" ]; then
@@ -292,8 +298,6 @@ lan_port_list() {
         done
     fi
 
-    # Если br-lan пуст, а в br-iptv что-то есть - значит это ре-ран
-    # после single_lan-режима. Берём порт из br-iptv чтобы не потерять.
     if [ -z "$ports" ]; then
         i=0
         while uci -q get "network.@device[$i]" >/dev/null 2>&1; do
@@ -306,7 +310,6 @@ lan_port_list() {
         done
     fi
 
-    # lan.device напрямую - VLAN или одиночный интерфейс без бриджа
     if [ -z "$ports" ]; then
         d=$(uci -q get network.lan.device 2>/dev/null | tr -d "\"'")
         case "$d" in
@@ -392,11 +395,6 @@ pick_iptv_port() {
     info "IPTV: $iptv_port"
 }
 
-# ---- VLAN device ----
-# Если parent - реальный netdev (DSA-порт, ethN, или уже VLAN-интерфейс),
-# 8021q заведётся нормально. Если parent - не netdev (swconfig-коммутатор),
-# честно говорим что не можем, пусть юзер настроит руками.
-
 ensure_vlan_dev() {
     n="$1"
     case "$n" in *.*) ;; *) return 0 ;; esac
@@ -404,7 +402,6 @@ ensure_vlan_dev() {
     vid="${n#*.}"
     case "$vid" in *[!0-9]*) warn "vid '$vid' не числовой, пропускаю $n"; return 0 ;; esac
 
-    # Уже есть?
     i=0
     while ucq get "network.@device[$i]" >/dev/null 2>&1; do
         nm=$(ucq get "network.@device[$i].name" 2>/dev/null | tr -d "\"'")
@@ -414,7 +411,7 @@ ensure_vlan_dev() {
 
     if [ ! -d "/sys/class/net/$parent" ]; then
         warn "родитель '$parent' не netdev (swconfig?). VLAN $n не создаю."
-        warn "Создай его вручную (switch_vlan) или укажи в настройках готовый"
+        warn "Создай вручную (switch_vlan) или укажи в настройках готовый"
         warn "VLAN-интерфейс, например eth0.20 если он уже есть."
         return 1
     fi
@@ -427,8 +424,6 @@ ensure_vlan_dev() {
     info "VLAN $n (parent=$parent vid=$vid)"
     return 0
 }
-
-# ---- PPPoE ----
 
 ask_pppoe() {
     [ "$use_pppoe" -eq 1 ] || return 0
@@ -445,13 +440,10 @@ ask_pppoe() {
     [ "$pppoe_pass" = "$p2" ] || die "пароли разные"
 }
 
-# ---- merge network ----
-
 merge_net() {
     ucq get network.wan >/dev/null 2>&1 || die "нет network.wan"
     ucq get network.lan >/dev/null 2>&1 || die "нет network.lan"
 
-    # br-lan
     if d=$(find_sec network device br-lan); then :; else
         d="network.br_lan"
         uc set "$d=device" || return 1
@@ -467,7 +459,6 @@ merge_net() {
     for p in $lan_ports; do [ "$p" = "$iptv_port" ] || n="$n $p"; done
     set_list "$d" ports "$n" || return 1
 
-    # br-iptv
     if d2=$(find_sec network device br-iptv); then :; else
         d2="network.br_iptv"
         uc set "$d2=device" || return 1
@@ -484,7 +475,6 @@ merge_net() {
     n="$n $iptv_port"
     set_list "$d2" ports "$n" || return 1
 
-    # iptv_lan
     if ! ucq get network.iptv_lan >/dev/null 2>&1; then
         uc set network.iptv_lan=interface || return 1
         uc set network.iptv_lan.proto=static || return 1
@@ -494,13 +484,11 @@ merge_net() {
     fi
     uc set network.iptv_lan.device=br-iptv || return 1
 
-    # wan device override
     if [ -n "$wan_dev" ]; then
         ensure_vlan_dev "$wan_dev" || return 1
         uc set "network.wan.device=$wan_dev" || return 1
     fi
 
-    # iptv device
     if [ -n "$iptv_dev" ]; then
         ensure_vlan_dev "$iptv_dev" || return 1
         idev="$iptv_dev"
@@ -528,7 +516,6 @@ merge_net() {
         [ -n "$cur" ] || uc add_list "network.iptv.ipaddr=$ip_up" || return 1
     fi
 
-    # pppoe
     if [ "$use_pppoe" -eq 1 ]; then
         uc set network.wan.proto=pppoe || return 1
         uc set "network.wan.username=$pppoe_user" || return 1
@@ -540,8 +527,6 @@ merge_net() {
     fi
     return 0
 }
-
-# ---- merge firewall ----
 
 merge_fw() {
     zi=$(ensure_zone iptv_zone iptv) || return 1
@@ -562,14 +547,11 @@ merge_fw() {
     rule_mcast=$(ensure_rule iptv_mcast 'Allow-IPTV-Multicast-UDP') || return 1
     uc set "$rule_mcast.src=iptv" || return 1
     uc set "$rule_mcast.proto=udp" || return 1
-    # dest - зона, не сеть. iptv_lan сидит в зоне lan.
     uc set "$rule_mcast.dest=lan" || return 1
     uc set "$rule_mcast.dest_ip=224.0.0.0/4" || return 1
     uc set "$rule_mcast.target=ACCEPT" || return 1
     return 0
 }
-
-# ---- merge dhcp ----
 
 merge_dhcp() {
     if ! ucq get dhcp.iptv_lan >/dev/null 2>&1; then
@@ -584,8 +566,6 @@ merge_dhcp() {
         uc set dhcp.iptv_lan.leasetime=12h || return 1
     return 0
 }
-
-# ---- merge igmpproxy ----
 
 find_phy() {
     i=0
@@ -639,8 +619,6 @@ merge_all() {
     merge_igmp || die "merge igmpproxy"
 }
 
-# ---- validate ----
-
 validate() {
     for f in $files; do
         [ -s "$workdir/$f" ] && { uc show "$f" >/dev/null 2>&1 || die "uci не читает $f"; }
@@ -675,13 +653,10 @@ validate() {
     return 0
 }
 
-# ---- health ----
-
 mgmt_alive() {
     for d in br-lan br-iptv; do
         ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet ' && return 0
     done
-    # fallback: любой не-wan интерфейс с IP
     for d in /sys/class/net/*; do
         n=${d##*/}
         case "$n" in lo|wan|wan.*|pppoe-*) continue ;; esac
@@ -715,8 +690,6 @@ health() {
     fw_has_mcast || { warn "нет multicast-правила в nft/iptables"; bad=1; }
     return "$bad"
 }
-
-# ---- apply ----
 
 apply_all() {
     arm_wd
@@ -770,8 +743,6 @@ do_install() {
     apply_all
 }
 
-# ---- capture ----
-
 need_tcpdump() {
     if ! command -v tcpdump >/dev/null 2>&1; then
         printf 'tcpdump не установлен. Ставим? (y/N): '
@@ -787,10 +758,13 @@ up_iface() {
     i=$(uci -q get network.iptv.device 2>/dev/null || true)
     [ -n "$i" ] || i=$(uci -q get network.wan.device 2>/dev/null || true)
     [ -n "$i" ] || i="wan"
-    if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
-        r=$(ubus call network.interface.iptv status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null || true)
-        [ -n "$r" ] || r=$(ubus call network.interface.iptv status 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null || true)
-        [ -n "$r" ] && i="$r"
+    if command -v ubus >/dev/null 2>&1; then
+        st=$(ubus call network.interface.iptv status 2>/dev/null)
+        if [ -n "$st" ]; then
+            r=$(printf '%s' "$st" | grep -oE '"l3_device"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"\([^"]*\)".*$/\1/')
+            [ -n "$r" ] || r=$(printf '%s' "$st" | grep -oE '"device"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/^[^:]*:[[:space:]]*"\([^"]*\)".*$/\1/')
+            [ -n "$r" ] && i="$r"
+        fi
     fi
     printf '%s' "$i"
 }
@@ -854,8 +828,6 @@ cap_auto() {
     info "Добавлено в igmpproxy."
 }
 
-# ---- status ----
-
 show_status() {
     printf '\n--- Статус ---\n'
     printf 'Модель:         %s\n' "$model"
@@ -882,8 +854,6 @@ show_status() {
     done
     fw_has_mcast && printf 'mcast:          OK\n' || printf 'mcast:          НЕТ\n'
 }
-
-# ---- settings ----
 
 edit_altnets() {
     printf '\nТекущий altnet (%d шт):\n' "$(printf '%s' "$altnet_list" | wc -w)"
@@ -934,8 +904,6 @@ menu_cfg() {
         esac
     done
 }
-
-# ---- menu ----
 
 menu() {
     while :; do
